@@ -1,6 +1,6 @@
-# Antigravity 免 TUN 代理修复工具集
+# Antigravity 免 TUN 代理工具集
 
-一键修复 **Antigravity 自动更新导致代理失效**的问题，并自动校准本地代理端口。
+让 **Antigravity 免开 TUN 全局代理**即可通过本地代理软件正常联网：通过 DLL 劫持实现进程级透明代理，双击一次即可完成「自愈 + 校准 + 启动」。自动更新清空劫持文件导致代理失效时，同一入口自动修复并校准本地代理端口。
 
 ## 背景
 
@@ -71,7 +71,6 @@ Get-Content sync.log -Tail 5
 │       ├── config-web.html  # 可视化配置页
 │       └── 使用说明.md      # 上游使用说明（原文）
 ├── Antigravity免TUN代理-日常验证与更新维护手册.md  # 完整运维手册（含排障速查）
-├── 提示词-Antigravity更新修复.md                 # 发给 AI 的自动修复指令
 └── README.md
 ```
 
@@ -93,6 +92,6 @@ Get-Content sync.log -Tail 5
 ## 上游项目与版权
 
 - 劫持方案及 DLL 来自开源项目 **[yuaotian/antigravity-proxy](https://github.com/yuaotian/antigravity-proxy)**（v2.2，win-x64），`extracted/` 下的 `version.dll`、`dbghelp.dll`、`config.json`、`config-web.html`、`使用说明.md` 均属该项目产物，版权归原作者。
-- 本仓库自研部分（`Sync-AntigravityProxy.ps1`、两个 `.cmd`、手册、提示词、`README.md`）供个人学习与运维使用，可自由复制修改。
+- 本仓库自研部分（`Sync-AntigravityProxy.ps1`、两个 `.cmd`、手册、`README.md`）供个人学习与运维使用，可自由复制修改。
 
 > 免责声明：DLL 劫持属于系统级注入技术，仅建议用于自己机器上的官方应用流量代理；请遵守当地法律与目标软件服务条款。
