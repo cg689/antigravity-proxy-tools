@@ -7,6 +7,23 @@
 #      Google, then align Antigravity's config.json (port + type) with it.
 # Safe to run repeatedly. Pure ASCII content on purpose.
 #
+# v3.5 (2026-09-07): second code-review hardening round.
+#   - Stage 1 now verifies files actually landed after Copy-Item. A failed
+#     copy (dll locked by a running Antigravity, or no write permission)
+#     used to be silently swallowed under SilentlyContinue and STILL
+#     reported as REDEPLOYED - a false success signal. Now exits with an
+#     explicit error telling the user to close Antigravity and retry.
+#   - config.json field-level rewrite now replaces only the FIRST port/type
+#     match (count=1), mirroring the read side. Regex.Replace defaults to
+#     replacing ALL matches, which would corrupt a future config that gains
+#     another port/type key (e.g. inside mirrors).
+#   - Write-Log warns on screen (once) if sync.log is unwritable instead
+#     of failing silently.
+#   - Mutex is explicitly released/disposed on the normal exit path.
+#   - Dynamic port scan probe timeout 2s -> 1s (pure-socks5 ports burn one
+#     wasted http timeout each; shorter cap keeps the scan fast).
+#   - Auto .cmd launcher: detects newest antigravity* dir (same fallback
+#     logic as the script) and pauses on a non-zero sync exit code.
 # v3.4 (2026-09-06): Google probe no longer depends on curl.exe. In some
 #   hosted/restricted shells curl.exe silently produces NO output at all
 #   (even --version), which made Stage 2 report every candidate as FAILED
@@ -49,6 +66,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 $mutex = New-Object System.Threading.Mutex($false, "AntigravityProxySync")
 if (-not $mutex.WaitOne(0)) {
     Write-Host "Another instance of this script is already running. Exiting." -ForegroundColor Yellow
+    $mutex.Dispose()
     exit 0
 }
 
@@ -92,12 +110,23 @@ $retryWait   = 5  # seconds between rounds
 
 function Write-Log([string]$msg) {
     $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $msg
-    Add-Content -Path $logFile -Value $line -Encoding UTF8
-    # trim log if it grows beyond ~256KB
-    $f = Get-Item $logFile
-    if ($f.Length -gt 262144) {
-        $tail = Get-Content $logFile -Tail 200
-        Set-Content -Path $logFile -Value $tail -Encoding UTF8
+    try {
+        Add-Content -Path $logFile -Value $line -Encoding UTF8 -ErrorAction Stop
+        # trim log if it grows beyond ~256KB
+        $f = Get-Item $logFile -ErrorAction Stop
+        if ($f.Length -gt 262144) {
+            $tail = Get-Content $logFile -Tail 200 -ErrorAction Stop
+            Set-Content -Path $logFile -Value $tail -Encoding UTF8 -ErrorAction Stop
+        }
+    } catch {
+        # Log file unwritable (e.g. read-only script dir). Warn once on
+        # screen so the user knows sync.log will have no record, instead
+        # of failing silently under the global SilentlyContinue.
+        if (-not $script:logWarned) {
+            Write-Host "WARN: cannot write sync.log ($logFile): $($_.Exception.Message)" -ForegroundColor DarkYellow
+            Write-Host "      Continuing without a log file." -ForegroundColor DarkYellow
+            $script:logWarned = $true
+        }
     }
 }
 
@@ -263,7 +292,7 @@ function Test-Candidate([int]$port, [string]$type, [int]$timeoutSec = 5) {
 }
 
 # --- stage 0: sanity ---
-Write-Host "=== Antigravity Proxy Sync v3.4 ===" -ForegroundColor Yellow
+Write-Host "=== Antigravity Proxy Sync v3.5 ===" -ForegroundColor Yellow
 Write-Host ""
 
 if (-not (Test-Path $installDir)) {
@@ -292,6 +321,16 @@ if ($missing.Count -eq 0) {
     }
     foreach ($f in $missing) {
         Copy-Item -LiteralPath (Join-Path $backupDir $f) -Destination (Join-Path $installDir $f) -Force
+    }
+    # Verify the files actually landed. With SilentlyContinue a failed copy
+    # (dll locked by a running Antigravity, or no write permission) would be
+    # swallowed and still reported as REDEPLOYED - a false success signal.
+    $stillMissing = @($missing | Where-Object { -not (Test-Path (Join-Path $installDir $_)) })
+    if ($stillMissing.Count -gt 0) {
+        Write-Log "ERROR: redeploy FAILED for: $($stillMissing -join ', ') - file locked by running Antigravity or no write permission to install dir."
+        Write-Host "ERROR: failed to restore: $($stillMissing -join ', ')" -ForegroundColor Red
+        Write-Host "Close Antigravity completely, then run this again." -ForegroundColor Red
+        exit 1
     }
     $redeployed = $true
     Write-Log "REDEPLOYED: $($missing -join ', ') restored from backup (Antigravity update had wiped them)."
@@ -339,10 +378,12 @@ if ($null -eq $winner) {
         Sort-Object
     foreach ($p in $ports) {
         $p = [int]$p
-        # Shorter 2s timeout here (vs 5s for fixed candidates) to keep the
-        # full-port scan fast on machines with many listening ports.
+        # Shorter 1s timeout here (vs 5s for fixed candidates): the full-port
+        # scan probes every listening port as http first, so a pure-socks5
+        # port burns one wasted http timeout. 1s keeps the scan fast on
+        # machines with many listening ports.
         foreach ($t in @("http", "socks5")) {
-            if (Test-Candidate -port $p -type $t -timeoutSec 2) {
+            if (Test-Candidate -port $p -type $t -timeoutSec 1) {
                 $winner = @{ name = "Custom $p"; port = $p; type = $t }
                 break
             }
@@ -400,8 +441,14 @@ if ($curPort -eq $winner.port -and $curType -eq $winner.type) {
 
 # Field-level rewrite: replace only the port and type values, preserving
 # every other byte (comments, indentation, key order) exactly as-is.
-$newRaw = [regex]::Replace($raw, '("port"\s*:\s*)\d+', ('${1}' + $winner.port))
-$newRaw = [regex]::Replace($newRaw, '("type"\s*:\s*)"[^"]*"', ('${1}"' + $winner.type + '"'))
+# count=1: mirror the read side (Match takes the FIRST occurrence).
+# Regex.Replace defaults to replacing ALL matches - if a future Antigravity
+# config gains another "port"/"type" key (e.g. inside mirrors), a global
+# replace would corrupt it.
+$rePort = New-Object System.Text.RegularExpressions.Regex('("port"\s*:\s*)\d+')
+$reType = New-Object System.Text.RegularExpressions.Regex('("type"\s*:\s*)"[^"]*"')
+$newRaw = $rePort.Replace($raw, ('${1}' + $winner.port), 1)
+$newRaw = $reType.Replace($newRaw, ('${1}"' + $winner.type + '"'), 1)
 $utf8Bom = New-Object System.Text.UTF8Encoding($true)
 [System.IO.File]::WriteAllText($configPath, $newRaw, $utf8Bom)
 Write-Log ("SWITCHED: {0}/{1} -> {2} {3}://127.0.0.1:{4} . Restart Antigravity to apply." -f $curType, $curPort, $winner.name, $winner.type, $winner.port)
@@ -411,3 +458,8 @@ if ($redeployed) {
     Write-Host "Hijack kit was also just restored from backup." -ForegroundColor Yellow
 }
 Write-Host "Restart Antigravity to apply." -ForegroundColor Yellow
+
+# Release the single-instance mutex on the normal exit path. Early exit
+# paths rely on process exit, where the OS reclaims the handle anyway.
+try { $mutex.ReleaseMutex() | Out-Null } catch { }
+$mutex.Dispose()
