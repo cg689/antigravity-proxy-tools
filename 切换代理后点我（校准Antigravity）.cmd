@@ -3,7 +3,7 @@ rem ============================================================
 rem  Antigravity Proxy Sync (manual entry)
 rem  Double-click AFTER switching proxy software, or AFTER an
 rem  Antigravity update broke the proxy. Then restart Antigravity.
-rem  Runs Sync-AntigravityProxy.ps1 (v3.5): SELF-HEALS (restores
+rem  Runs Sync-AntigravityProxy.ps1 (v3.6): SELF-HEALS (restores
 rem  version.dll / dbghelp.dll / config.json from backup if the
 rem  update wiped them) then auto-calibrates the proxy port among
 rem  9 common apps plus a dynamic full-port scan. One double-click

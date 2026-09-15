@@ -2,7 +2,8 @@
 
 > 适用环境：本机（Windows，Antigravity 2.10.0 x64，2026-08-26 起实测兼容）
 > 方案：antigravity-proxy v2.2（version.dll 劫持，进程级代理，免 TUN、免管理员）
-> 整理日期：2026-08-22 ｜ 最近更新：2026-08-26（脚本升级为自愈版 v3.0）
+> 整理日期：2026-08-22 ｜ 最近更新：2026-09-15（脚本升级 v3.6，健壮性修复）
+> 仓库位置：`E:\Project\antigravity-proxy-tools\`（2026-09-07 从 `E:\文档\Antigravity管理\` 迁入）
 
 ---
 
@@ -96,10 +97,10 @@ curl.exe -x http://127.0.0.1:7688 -s -o NUL -w "%{http_code}" http://www.gstatic
 **相关文件**：
 | 文件 | 作用 |
 |---|---|
-| `E:\文档\Antigravity管理\切换代理后点我（校准Antigravity）.cmd` | 手动校准入口 v4（2026-08-26：调用的脚本已升级自愈版；纯 ASCII+CRLF，显示详细检测过程，按任意键关闭） |
-| `E:\文档\Antigravity管理\Antigravity（自动代理）.cmd` | 校准+启动二合一入口（2026-08-26 更新；更新失效后双击这一个即可全自动修复+启动） |
-| `E:\文档\Antigravity管理\Sync-AntigravityProxy.ps1` | 检测+改配置主脚本 **v3.0 自愈版**（2026-08-26：先检测劫持套件缺失并从 `antigravity-proxy-setup\extracted\` 自动重部署，再做端口校准；备份路径按脚本所在目录推导；纯 ASCII，无编码风险） |
-| `E:\文档\Antigravity管理\sync.log` | 历次检测日志（`REDEPLOYED` = 更新清空后已自动恢复） |
+| `E:\Project\antigravity-proxy-tools\切换代理后点我（校准Antigravity）.cmd` | 手动校准入口（纯 ASCII+CRLF，显示详细检测过程，按任意键关闭） |
+| `E:\Project\antigravity-proxy-tools\Antigravity（自动代理）.cmd` | 校准+启动二合一入口（更新失效后双击这一个即可全自动修复+启动；脚本非零退出时会暂停并**不**启动 Antigravity） |
+| `E:\Project\antigravity-proxy-tools\Sync-AntigravityProxy.ps1` | 检测+改配置主脚本 **v3.6**（自愈：从 `antigravity-proxy-setup\extracted\` 重部署 3 个劫持文件；校准：探测可用代理端口并改写 `config.json` 的 `proxy.port`/`proxy.type`。v3.6 起：配置损坏自动从备份恢复、写入原子化、写后校验不通过则还原并不报成功、不再注入 BOM。纯 ASCII，无编码风险） |
+| `E:\Project\antigravity-proxy-tools\sync.log` | 历次检测日志（`REDEPLOYED` = 更新清空后已自动恢复；`RECOVERED` = 配置损坏已从备份恢复；`CLEANED` = 清理了旧版遗留的 BOM） |
 
 ---
 
@@ -142,11 +143,11 @@ Test-NetConnection 127.0.0.1 -Port 7688 -InformationLevel Quiet; Test-Path "C:\U
 
 **Antigravity 每次自动更新都会清掉安装目录里的 version.dll、dbghelp.dll 和 config.json**，表现为：突然又不能联网了。
 
-**✅ 现在的处理方式（2026-08-26 起，脚本已升级为自愈版）：**
+**✅ 现在的处理方式（2026-08-26 起脚本自愈，2026-09-15 起为 v3.6）：**
 
-校准脚本 v3.0 会**自动检测文件缺失并从备份文件夹重部署**，所以更新后只需要：
+校准脚本 v3.6 会**自动检测文件缺失或损坏并从备份文件夹重部署/恢复**，所以更新后只需要：
 
-1. **双击**：`E:\文档\Antigravity管理\Antigravity（自动代理）.cmd`
+1. **双击**：`E:\Project\antigravity-proxy-tools\Antigravity（自动代理）.cmd`
    - 自动恢复缺失的 version.dll / dbghelp.dll / config.json
    - 自动把 config.json 校准到当前在跑的代理软件
    - 然后自动启动 Antigravity
@@ -224,7 +225,7 @@ Test-NetConnection 127.0.0.1 -Port 7688 -InformationLevel Quiet; Test-Path "C:\U
 ## 七、一句话口诀
 
 > **随便开哪个代理软件（不用开 TUN）→ 换了软件就双击「切换代理后点我」→ 重启 Antigravity = 正常。
-> 突然不能用了 = 八成是 Antigravity 更新清了文件，双击「Antigravity（自动代理）」即可自动恢复（v3.0 自愈版，2026-08-26 起）。**
+> 突然不能用了 = 八成是 Antigravity 更新清了文件，双击「Antigravity（自动代理）」即可自动恢复（自愈版脚本，2026-08-26 起；当前 v3.6）。**
 
 ---
 
@@ -232,4 +233,6 @@ Test-NetConnection 127.0.0.1 -Port 7688 -InformationLevel Quiet; Test-Path "C:\U
 
 | 日期 | Antigravity 版本 | 事件 / 动作 | 结果 |
 |---|---|---|---|
+| 2026-09-15 | 更新后（exe 日期 09-11） | 发现 9/11 的自动更新再次清空了 3 个劫持文件（未被及时察觉）；运行 v3.6 自愈 + 校准 | REDEPLOYED 3 files → SWITCHED 至 v2rayN socks5://127.0.0.1:10808，约 4 秒完成 |
+| 2026-09-15 | — | 健壮性压测发现两处「假成功」缺陷并修复，发布 v3.6 | 修后回归：正常路径 / 端口纠错 / 多 port 键 / 配置损坏 / 0 字节 / BOM 清理 全部通过 |
 | 2026-08-27 | 未知（更新后） | 更新清空了 3 个劫持文件，自愈脚本 v3.0 重部署 + 校准端口 | REDEPLOYED 3 files → SWITCHED 至 v2rayN socks5://127.0.0.1:10808，Google 204 通 |

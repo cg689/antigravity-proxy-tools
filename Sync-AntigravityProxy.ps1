@@ -7,6 +7,33 @@
 #      Google, then align Antigravity's config.json (port + type) with it.
 # Safe to run repeatedly. Pure ASCII content on purpose.
 #
+# v3.6 (2026-09-15): robustness pass. Two false-success bugs found by
+#   adversarial testing are fixed, plus the write path is hardened.
+#   - BUG 1 (wrong key): the port/type regexes were unanchored, so they hit
+#     the FIRST "port"/"type" anywhere in the file. A config carrying another
+#     "port" key ahead of the proxy block (e.g. a routing rule) made the
+#     script read AND rewrite that unrelated key, leave the real proxy.port
+#     untouched, and still log SWITCHED - a green "fixed" on a still-broken
+#     config. Both sides are now scoped to the "proxy" object, located by a
+#     brace-depth scan (Get-JsonObjectSpan) that handles nested objects.
+#   - BUG 2 (undetected corruption): stage 1 only did Test-Path (existence),
+#     and the port/type regex only checked those two keys were present. A
+#     config truncated mid-file still has both keys, so it passed, got
+#     rewritten, and was reported as SWITCHED while remaining invalid JSON -
+#     Antigravity then fails to load it and the proxy dies silently. The
+#     config is now JSON-parsed before use; if parsing fails (or proxy
+#     port/type are absent) it is restored from the pristine backup and
+#     re-checked, instead of being reported as fine.
+#   - The write is now atomic (temp file + File.Replace) and followed by a
+#     post-write assertion: the file is re-read, re-parsed, and proxy.port/
+#     proxy.type must match the detected winner. If not, the original bytes
+#     are put back and the script exits non-zero - it never prints SWITCHED
+#     on a write it could not verify.
+#   - Encoding now matches the upstream file: written without a BOM (earlier
+#     versions added one), and a BOM left behind by those versions is
+#     stripped on the next run.
+#   - Config-corrupt path now self-recovers from the backup like the missing
+#     file case does, instead of only telling the user to go look at it.
 # v3.5 (2026-09-07): second code-review hardening round.
 #   - Stage 1 now verifies files actually landed after Copy-Item. A failed
 #     copy (dll locked by a running Antigravity, or no write permission)
@@ -291,8 +318,57 @@ function Test-Candidate([int]$port, [string]$type, [int]$timeoutSec = 5) {
     return $false
 }
 
+function ConvertFrom-JsonSafe([string]$text) {
+    # Parse JSON, returning $null instead of throwing. Used as the single
+    # validity gate for config.json: a file that cannot be parsed is treated
+    # as corrupt no matter how many expected keys it appears to contain.
+    if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+    try { return ($text | ConvertFrom-Json) } catch { return $null }
+}
+
+function Get-JsonObjectSpan([string]$text, [string]$key) {
+    # Locate the object value of a top-level "key": { ... } and return its
+    # span. Brace-depth aware and string aware, so nested objects and braces
+    # inside string values do not fool it. Returns $null when not found.
+    # This is what keeps the port/type rewrite scoped to the proxy block
+    # instead of hitting the first matching key anywhere in the file.
+    $m = [regex]::Match($text, '"' + [regex]::Escape($key) + '"\s*:\s*\{')
+    if (-not $m.Success) { return $null }
+    $open = $m.Index + $m.Length - 1
+    $depth = 0
+    $inStr = $false
+    for ($i = $open; $i -lt $text.Length; $i++) {
+        $ch = $text[$i].ToString()
+        if ($inStr) {
+            if ($ch -eq '\') { $i++ }                # skip escaped char
+            elseif ($ch -eq '"') { $inStr = $false }
+            continue
+        }
+        if ($ch -eq '"') { $inStr = $true; continue }
+        if ($ch -eq '{') { $depth++ }
+        elseif ($ch -eq '}') {
+            $depth--
+            if ($depth -eq 0) { return @{ Start = $open; End = $i } }
+        }
+    }
+    return $null
+}
+
+function Update-ConfigFile([string]$path, [string]$text) {
+    # Atomic write: stage to a temp file, then swap it in. A crash or power
+    # loss mid-write can no longer leave a half-written config.json behind -
+    # which is exactly the corrupt state that used to go undetected.
+    $tmp = "$path.tmp"
+    [System.IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($false)))
+    try {
+        [System.IO.File]::Replace($tmp, $path, $null)
+    } catch {
+        Move-Item -LiteralPath $tmp -Destination $path -Force
+    }
+}
+
 # --- stage 0: sanity ---
-Write-Host "=== Antigravity Proxy Sync v3.5 ===" -ForegroundColor Yellow
+Write-Host "=== Antigravity Proxy Sync v3.6 ===" -ForegroundColor Yellow
 Write-Host ""
 
 if (-not (Test-Path $installDir)) {
@@ -394,28 +470,59 @@ if ($null -eq $winner) {
 
 Write-Host ""
 
-# Read config as raw text and extract port/type via regex (field-level,
-# keep original bytes). This avoids a ConvertFrom-Json -> ConvertTo-Json
-# full rewrite, which could mangle the file if Antigravity changes its
-# config shape in a future update (single-element arrays, depth > 10, etc).
-try {
-    $raw = Get-Content $configPath -Raw -Encoding UTF8
-} catch {
-    Write-Log "ERROR: cannot read config.json: $configPath ($($_.Exception.Message))"
-    Write-Host "ERROR: cannot read config.json: $configPath" -ForegroundColor Red
-    exit 1
+# Read config.json and gate it on a real JSON parse. The old code only
+# regex-matched "port"/"type" - a structurally broken file can still contain
+# both keys, so it was rewritten and reported as SWITCHED while remaining
+# invalid JSON. Antigravity then failed to load it and the proxy died behind
+# a green "fixed" message.
+function Read-ProxyEndpoint([string]$path) {
+    # Returns @{ Raw; Port; Type; HadBom } or $null when the file is
+    # unreadable, not valid JSON, or lacks a usable proxy.port/proxy.type.
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($path)
+        $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+    } catch {
+        return $null
+    }
+    $hadBom = $false
+    if ($text.Length -gt 0 -and [int][char]$text[0] -eq 0xFEFF) {
+        $text = $text.Substring(1)
+        $hadBom = $true
+    }
+    $obj = ConvertFrom-JsonSafe $text
+    if ($null -eq $obj -or $null -eq $obj.proxy) { return $null }
+    $p = 0
+    $t = ''
+    if ($null -ne $obj.proxy.port) { $p = [int]$obj.proxy.port }
+    if ($null -ne $obj.proxy.type) { $t = [string]$obj.proxy.type }
+    if ($p -le 0 -or [string]::IsNullOrEmpty($t)) { return $null }
+    return @{ Raw = $text; Port = $p; Type = $t; HadBom = $hadBom }
 }
-$curPort = 0
-$curType = ''
-$m = [regex]::Match($raw, '"port"\s*:\s*(\d+)')
-if ($m.Success) { $curPort = [int]$m.Groups[1].Value }
-$m = [regex]::Match($raw, '"type"\s*:\s*"([^"]+)"')
-if ($m.Success) { $curType = $m.Groups[1].Value }
-if ($curPort -le 0 -or [string]::IsNullOrEmpty($curType)) {
-    Write-Log "ERROR: config.json has no valid port/type - file may be corrupt. Not touching it."
-    Write-Host "ERROR: config.json has no valid port/type - file may be corrupt. Not touched. Check the backup." -ForegroundColor Red
-    exit 1
+
+$cfg = Read-ProxyEndpoint $configPath
+if ($null -eq $cfg) {
+    # Unreadable or corrupt. Recover from the pristine backup instead of
+    # only reporting the problem and leaving the user stuck.
+    $backupCfg = Join-Path $backupDir 'config.json'
+    if (Test-Path $backupCfg) {
+        Write-Log "WARN: config.json unreadable/corrupt (invalid JSON or no proxy.port/type) - restoring from backup."
+        Write-Host "config.json looked corrupt - restoring it from the backup..." -ForegroundColor Yellow
+        Copy-Item -LiteralPath $backupCfg -Destination $configPath -Force
+        $cfg = Read-ProxyEndpoint $configPath
+    }
+    if ($null -eq $cfg) {
+        Write-Log "ERROR: config.json unreadable/corrupt and the backup could not fix it. Not touching it."
+        Write-Host "ERROR: config.json is corrupt and the backup did not fix it: $configPath" -ForegroundColor Red
+        Write-Host "Backup folder: $backupDir" -ForegroundColor Red
+        exit 1
+    }
+    Write-Log "RECOVERED: corrupt config.json replaced from backup."
+    Write-Host "Recovered: config.json replaced from backup." -ForegroundColor Green
 }
+
+$raw = $cfg.Raw
+$curPort = $cfg.Port
+$curType = $cfg.Type
 
 if ($null -eq $winner) {
     $candList = ($candidates | ForEach-Object { "$($_.name):$($_.port)" }) -join ', '
@@ -430,6 +537,14 @@ if ($null -eq $winner) {
 }
 
 if ($curPort -eq $winner.port -and $curType -eq $winner.type) {
+    if ($cfg.HadBom) {
+        # An earlier version of this script wrote config.json with a BOM the
+        # upstream file never had. Rewrite it clean so the file returns to
+        # the original encoding (no BOM).
+        Update-ConfigFile -path $configPath -text $raw
+        Write-Log "CLEANED: stripped a stray UTF-8 BOM left by an earlier script version."
+        Write-Host "Removed a stray UTF-8 BOM from config.json." -ForegroundColor Yellow
+    }
     Write-Log ("OK: {0} ({1}://127.0.0.1:{2}) matches config, no change." -f $winner.name, $winner.type, $winner.port)
     Write-Host "RESULT: OK" -ForegroundColor Green
     Write-Host "$($winner.name) ($($winner.type)://127.0.0.1:$($winner.port)) matches config, no change needed." -ForegroundColor Green
@@ -439,18 +554,42 @@ if ($curPort -eq $winner.port -and $curType -eq $winner.type) {
     exit 0
 }
 
-# Field-level rewrite: replace only the port and type values, preserving
-# every other byte (comments, indentation, key order) exactly as-is.
-# count=1: mirror the read side (Match takes the FIRST occurrence).
-# Regex.Replace defaults to replacing ALL matches - if a future Antigravity
-# config gains another "port"/"type" key (e.g. inside mirrors), a global
-# replace would corrupt it.
+# Field-level rewrite: replace only the port and type values INSIDE the
+# "proxy" object, preserving every other byte (comments, indentation, key
+# order) exactly as-is.
+# The span comes from Get-JsonObjectSpan, so an unrelated "port"/"type" key
+# elsewhere in the file (a routing rule, a mirror entry) can never be hit.
+$span = Get-JsonObjectSpan $raw 'proxy'
+if ($null -eq $span) {
+    Write-Log "ERROR: cannot locate the 'proxy' object in config.json - refusing to rewrite it."
+    Write-Host "ERROR: no 'proxy' object found in config.json - not touching it." -ForegroundColor Red
+    exit 1
+}
+$head = $raw.Substring(0, $span.Start)
+$body = $raw.Substring($span.Start, $span.End - $span.Start + 1)
+$tail = $raw.Substring($span.End + 1)
 $rePort = New-Object System.Text.RegularExpressions.Regex('("port"\s*:\s*)\d+')
 $reType = New-Object System.Text.RegularExpressions.Regex('("type"\s*:\s*)"[^"]*"')
-$newRaw = $rePort.Replace($raw, ('${1}' + $winner.port), 1)
-$newRaw = $reType.Replace($newRaw, ('${1}"' + $winner.type + '"'), 1)
-$utf8Bom = New-Object System.Text.UTF8Encoding($true)
-[System.IO.File]::WriteAllText($configPath, $newRaw, $utf8Bom)
+$body = $rePort.Replace($body, ('${1}' + $winner.port), 1)
+$body = $reType.Replace($body, ('${1}"' + $winner.type + '"'), 1)
+$newRaw = $head + $body + $tail
+
+# Keep the pre-write bytes so a failed verification can put them back.
+$origBytes = [System.IO.File]::ReadAllBytes($configPath)
+Update-ConfigFile -path $configPath -text $newRaw
+
+# Post-write assertion: never report SWITCHED on a write we could not verify.
+# Covers both "the rewrite silently missed" and "the file did not survive".
+$check = Read-ProxyEndpoint $configPath
+if ($null -eq $check -or $check.Port -ne $winner.port -or $check.Type -ne $winner.type) {
+    $checkDesc = 'unparsable'
+    if ($null -ne $check) { $checkDesc = "$($check.Type)/$($check.Port)" }
+    try { [System.IO.File]::WriteAllBytes($configPath, $origBytes) } catch { }
+    Write-Log ("ERROR: post-write verification FAILED (expected {0}/{1}, file reads {2}). Original config.json restored." -f $winner.type, $winner.port, $checkDesc)
+    Write-Host "ERROR: wrote config.json but could not verify it - original file put back." -ForegroundColor Red
+    Write-Host "Expected $($winner.type)/$($winner.port), got $checkDesc. Check the file: $configPath" -ForegroundColor Red
+    exit 1
+}
 Write-Log ("SWITCHED: {0}/{1} -> {2} {3}://127.0.0.1:{4} . Restart Antigravity to apply." -f $curType, $curPort, $winner.name, $winner.type, $winner.port)
 Write-Host "RESULT: SWITCHED" -ForegroundColor Green
 Write-Host "$curType/$curPort -> $($winner.name) $($winner.type)://127.0.0.1:$($winner.port)" -ForegroundColor Green

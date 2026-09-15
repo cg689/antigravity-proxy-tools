@@ -1,6 +1,6 @@
 @echo off
 rem Antigravity launcher with proxy auto-sync (2026-09-07).
-rem Runs Sync-AntigravityProxy.ps1 (v3.5), which SELF-HEALS after
+rem Runs Sync-AntigravityProxy.ps1 (v3.6), which SELF-HEALS after
 rem Antigravity updates (restores version.dll / dbghelp.dll / config.json
 rem from backup, then auto-calibrates the proxy port among 9 common apps
 rem plus a dynamic full-port scan), then launches Antigravity.
