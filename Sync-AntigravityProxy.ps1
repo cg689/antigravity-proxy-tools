@@ -1,11 +1,23 @@
 ﻿# Sync-AntigravityProxy.ps1
-# Two jobs, in order:
+# Jobs, in order:
+#   0. TUN guard: if a system TUN already captures Antigravity, quarantine the
+#      proxy hijack kit and skip calibration so the two proxy paths do not mix.
 #   1. SELF-HEAL: if Antigravity's auto-update wiped the proxy hijack kit
 #      (version.dll / dbghelp.dll / config.json), re-deploy them from the
 #      local backup folder next to this script.
 #   2. CALIBRATE: auto-detect which local proxy app is alive AND can reach
 #      Google, then align Antigravity's config.json (port + type) with it.
 # Safe to run repeatedly. Pure ASCII content on purpose.
+#
+# v3.7 (2026-09-17): TUN coexistence fix.
+#   - Detect an active TUN configuration/adapter before self-healing. A TUN
+#     client already captures Antigravity and its children; loading the DLL
+#     hijack as well creates two transparent proxy paths and can make the UI
+#     report "Failed to fetch" when a conversation starts.
+#   - Quarantine version.dll / dbghelp.dll / config.json while TUN is active,
+#     skip calibration, and let the normal launcher start a clean process.
+#     When TUN is disabled, the next run restores the quarantined files before
+#     the existing self-heal/calibration flow.
 #
 # v3.6 (2026-09-15): robustness pass. Two false-success bugs found by
 #   adversarial testing are fixed, plus the write path is hardened.
@@ -86,6 +98,16 @@
 #   retry rounds for proxy port warmup after switching proxy apps.
 
 $ErrorActionPreference = 'SilentlyContinue'
+
+# TUN-aware launch support. Keep this in a small separate file so detection
+# and the reversible quarantine operation can be regression-tested without
+# starting Antigravity or touching a real installation.
+$tunnelHelper = Join-Path $PSScriptRoot 'AntigravityProxy.Tunnel.ps1'
+if (-not (Test-Path -LiteralPath $tunnelHelper -PathType Leaf)) {
+    Write-Host "ERROR: missing TUN helper: $tunnelHelper" -ForegroundColor Red
+    exit 1
+}
+. $tunnelHelper
 
 # --- single-instance guard: prevent two concurrent runs (e.g. double-click
 # --- twice) from racing on config.json / sync.log. Local namespace, so it
@@ -368,7 +390,7 @@ function Update-ConfigFile([string]$path, [string]$text) {
 }
 
 # --- stage 0: sanity ---
-Write-Host "=== Antigravity Proxy Sync v3.6 ===" -ForegroundColor Yellow
+Write-Host "=== Antigravity Proxy Sync v3.7 ===" -ForegroundColor Yellow
 Write-Host ""
 
 if (-not (Test-Path $installDir)) {
@@ -376,6 +398,57 @@ if (-not (Test-Path $installDir)) {
     Write-Host "ERROR: Antigravity install dir not found: $installDir" -ForegroundColor Red
     Write-Host "Antigravity may have moved to a new install path. Update the installDir line in this script." -ForegroundColor Red
     exit 1
+}
+
+# --- stage 0.5: avoid double interception when a system TUN is active ---
+# A TUN route already covers Antigravity and its child processes. Keeping the
+# version.dll proxy shim in the application directory makes the same traffic
+# pass through both the shim and the TUN client, which is the failure mode this
+# guard prevents.
+$tunnelStatus = Get-TunnelModeStatus
+if ($tunnelStatus.Enabled) {
+    Write-Host "--- TUN mode detected: disabling the DLL hijack for this launch ---" -ForegroundColor Yellow
+    Write-Host ("Evidence: {0}" -f ($tunnelStatus.Evidence -join ', ')) -ForegroundColor DarkGray
+    $kitOnDisk = @($kitFiles | Where-Object { Test-Path (Join-Path $installDir $_) })
+    $quarantinedOnDisk = @($kitFiles | Where-Object { Test-Path (Join-Path $installDir ("$_.tun-disabled")) })
+    $runningAg = @(Get-Process -Name 'Antigravity', 'agy', 'language_server_windows_x64' -ErrorAction SilentlyContinue)
+    if ($runningAg.Count -gt 0 -and ($kitOnDisk.Count -gt 0 -or $quarantinedOnDisk.Count -gt 0)) {
+        $runningNames = @($runningAg | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
+        Write-Log "ERROR: TUN is active but Antigravity processes are still running ($runningNames); close them before disabling the DLL hijack."
+        Write-Host "ERROR: Antigravity is still running ($runningNames)." -ForegroundColor Red
+        Write-Host "Close Antigravity completely (including its tray process), then run this launcher again." -ForegroundColor Red
+        exit 1
+    }
+    $disabled = Disable-HijackKitForTunnel -InstallDir $installDir
+    if ($disabled.Failed.Count -gt 0) {
+        Write-Log "ERROR: could not quarantine hijack files while TUN is active: $($disabled.Failed -join ', ')"
+        Write-Host "ERROR: could not disable the DLL hijack: $($disabled.Failed -join ', ')" -ForegroundColor Red
+        Write-Host "Close Antigravity completely, then run this launcher again." -ForegroundColor Red
+        exit 1
+    }
+    $disabledNames = @($disabled.Moved + $disabled.AlreadyDisabled)
+    if ($disabledNames.Count -gt 0) {
+        Write-Log "TUN-MODE: hijack kit disabled for clean launch ($($disabledNames -join ', ')); evidence=$($tunnelStatus.Evidence -join ', ')"
+        Write-Host ("TUN-MODE: DLL hijack disabled ({0}). Port calibration skipped." -f ($disabledNames -join ', ')) -ForegroundColor Green
+    } else {
+        Write-Log "TUN-MODE: no hijack files present; clean launch; evidence=$($tunnelStatus.Evidence -join ', ')"
+        Write-Host "TUN-MODE: no DLL hijack files present. Port calibration skipped." -ForegroundColor Green
+    }
+    Write-Host "Antigravity will use the active TUN route directly." -ForegroundColor Yellow
+    exit 0
+}
+
+# If TUN was just turned off, put the exact files we quarantined back before
+# the normal self-heal check. Files recreated by an updater are preserved.
+$restored = Restore-HijackKitAfterTunnel -InstallDir $installDir
+if ($restored.Failed.Count -gt 0) {
+    Write-Log "ERROR: could not restore files after TUN was disabled: $($restored.Failed -join ', ')"
+    Write-Host "ERROR: could not restore files after TUN was disabled: $($restored.Failed -join ', ')" -ForegroundColor Red
+    exit 1
+}
+if ($restored.Restored.Count -gt 0) {
+    Write-Log "RESTORED: TUN-disabled hijack files restored: $($restored.Restored -join ', ')"
+    Write-Host ("RESTORED after TUN was disabled: {0}" -f ($restored.Restored -join ', ')) -ForegroundColor Green
 }
 
 # --- stage 1: self-heal the hijack kit (fixes 'Antigravity updated, proxy broke') ---

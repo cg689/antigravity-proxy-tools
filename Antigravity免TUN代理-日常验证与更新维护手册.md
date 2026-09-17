@@ -2,7 +2,7 @@
 
 > 适用环境：本机（Windows，Antigravity 2.10.0 x64，2026-08-26 起实测兼容）
 > 方案：antigravity-proxy v2.2（version.dll 劫持，进程级代理，免 TUN、免管理员）
-> 整理日期：2026-08-22 ｜ 最近更新：2026-09-15（脚本升级 v3.6，健壮性修复）
+> 整理日期：2026-08-22 ｜ 最近更新：2026-09-17（脚本升级 v3.7，TUN 兼容修复）
 > 仓库位置：`E:\Project\antigravity-proxy-tools\`（2026-09-07 从 `E:\文档\Antigravity管理\` 迁入）
 
 ---
@@ -17,7 +17,8 @@ Antigravity 及其子进程  →  version.dll（安装目录里的劫持文件�
 ```
 
 **关键认知：**
-- TUN 模式、系统代理都**不需要开**，代理软件只要**在后台运行**即可
+- 免 TUN 模式下 TUN、系统代理都**不需要开**，代理软件只要**在后台运行**即可
+- 如果 TUN 已经开启，必须通过本仓库的自动启动器进入 Antigravity；脚本会检测 TUN 并隔离 DLL 劫持，避免重复代理导致 `Failed to fetch`
 - ~~换代理软件 = 手动改 config.json~~ → **有校准脚本**（2026-08-22 起）：换软件后双击「切换代理后点我」即可自动改配置，见「二·五、手动切换」
 
 ---
@@ -86,7 +87,7 @@ curl.exe -x http://127.0.0.1:7688 -s -o NUL -w "%{http_code}" http://www.gstatic
    - **如果第一轮所有端口全没通过，会自动等 5 秒重试**（最多 3 轮），解决刚切完代理软件端口还没起来的情况
    - 窗口会**实时显示**每个端口的检测过程（端口是否在听 → Google 是否可达）
    - 第一个通过的 = 当前生效代理，自动改写 config.json 的 port 和 type
-   - 窗口最终显示结果：`OK` / `SWITCHED` = 成功；`NO-PROXY` = 三轮重试后仍不通（先检查软件和节点）
+   - 窗口最终显示结果：`OK` / `SWITCHED` = 成功；`TUN-MODE` = 已检测到 TUN 并隔离 DLL；`NO-PROXY` = 三轮重试后仍不通（先检查软件和节点）
 2. **重启 Antigravity**（完全退出再打开），生效
 
 > **如果你刚切完代理软件**：直接双击脚本即可，重试机制会等代理端口起来。不用手动等。
@@ -99,7 +100,8 @@ curl.exe -x http://127.0.0.1:7688 -s -o NUL -w "%{http_code}" http://www.gstatic
 |---|---|
 | `E:\Project\antigravity-proxy-tools\切换代理后点我（校准Antigravity）.cmd` | 手动校准入口（纯 ASCII+CRLF，显示详细检测过程，按任意键关闭） |
 | `E:\Project\antigravity-proxy-tools\Antigravity（自动代理）.cmd` | 校准+启动二合一入口（更新失效后双击这一个即可全自动修复+启动；脚本非零退出时会暂停并**不**启动 Antigravity） |
-| `E:\Project\antigravity-proxy-tools\Sync-AntigravityProxy.ps1` | 检测+改配置主脚本 **v3.6**（自愈：从 `antigravity-proxy-setup\extracted\` 重部署 3 个劫持文件；校准：探测可用代理端口并改写 `config.json` 的 `proxy.port`/`proxy.type`。v3.6 起：配置损坏自动从备份恢复、写入原子化、写后校验不通过则还原并不报成功、不再注入 BOM。纯 ASCII，无编码风险） |
+ | `E:\Project\antigravity-proxy-tools\Sync-AntigravityProxy.ps1` | 检测+改配置主脚本 **v3.7**（先检测 TUN；TUN 开启时隔离 3 个劫持文件并跳过校准，关闭后自动恢复；否则执行自愈和端口校准。v3.6 起：配置损坏自动从备份恢复、写入原子化、写后校验不通过则还原并不报成功、不再注入 BOM。纯 ASCII，无编码风险） |
+ | `E:\Project\antigravity-proxy-tools\AntigravityProxy.Tunnel.ps1` | TUN 配置/适配器检测，以及 `.tun-disabled` 可逆隔离与恢复 |
 | `E:\Project\antigravity-proxy-tools\sync.log` | 历次检测日志（`REDEPLOYED` = 更新清空后已自动恢复；`RECOVERED` = 配置损坏已从备份恢复；`CLEANED` = 清理了旧版遗留的 BOM） |
 
 ---
@@ -143,13 +145,13 @@ Test-NetConnection 127.0.0.1 -Port 7688 -InformationLevel Quiet; Test-Path "C:\U
 
 **Antigravity 每次自动更新都会清掉安装目录里的 version.dll、dbghelp.dll 和 config.json**，表现为：突然又不能联网了。
 
-**✅ 现在的处理方式（2026-08-26 起脚本自愈，2026-09-15 起为 v3.6）：**
+**✅ 现在的处理方式（2026-08-26 起脚本自愈，2026-09-17 起为 v3.7）：**
 
-校准脚本 v3.6 会**自动检测文件缺失或损坏并从备份文件夹重部署/恢复**，所以更新后只需要：
+校准脚本 v3.7 会先判断 TUN 状态：TUN 开启时不重部署 DLL，而是保持干净启动；TUN 关闭时再自动检测文件缺失或损坏并从备份文件夹重部署/恢复，所以更新后只需要：
 
 1. **双击**：`E:\Project\antigravity-proxy-tools\Antigravity（自动代理）.cmd`
-   - 自动恢复缺失的 version.dll / dbghelp.dll / config.json
-   - 自动把 config.json 校准到当前在跑的代理软件
+   - TUN 开启：隔离 version.dll / dbghelp.dll / config.json，跳过 DLL 校准
+   - TUN 关闭：自动恢复缺失的 version.dll / dbghelp.dll / config.json，并把 config.json 校准到当前在跑的代理软件
    - 然后自动启动 Antigravity
    - 一气呵成，什么都不用手动做
 2. 或者双击 `切换代理后点我（校准Antigravity）.cmd` 只做修复校准、不启动 IDE（日志里出现 `REDEPLOYED` = 文件已自动恢复）
@@ -190,6 +192,7 @@ Test-NetConnection 127.0.0.1 -Port 7688 -InformationLevel Quiet; Test-Path "C:\U
 | 症状 | 原因 | 处理 |
 |---|---|---|
 | Antigravity 完全无网络，proxy 日志不存在 | DLL 没加载 | ① 检查 version.dll 是否还在安装目录（可能被更新清掉）② 火绒/杀毒软件拦截了注入 → 把 `C:\Users\Administrator\AppData\Local\Programs\antigravity\` 整个目录加入火绒信任区 |
+| **已开启 TUN，进入 Antigravity 后发送消息提示 `Failed to start conversation` / `Failed to fetch`** | TUN 与 DLL 劫持同时接管了 Antigravity，形成重复透明代理 | 使用 `Antigravity（自动代理）.cmd` 启动；看到 `TUN-MODE` 后再重试。关闭 TUN 后重新运行该启动器，会恢复免 TUN 模式 |
 | 日志里有"隧道建立成功"，但 Agent 报 `Agent execution terminated due to error` 或 `User location is not supported` | **出口节点 IP 被 Google 拒绝**（机房 IP 常见），不是 DLL 问题 | 在代理软件里换节点，优先选标注"住宅/原生/IPLC"的节点，换完直接重试 |
 | 启动 Antigravity 弹 0xc0000142 错误 | 缺少运行库或 DLL 位数不对 | 安装"微软常用运行库合集"；确认用的是 x64 版 version.dll |
 | 代理软件开着但端口测试 False | 软件没正常启动核心 / 端口被改 | 重启代理软件；在软件设置里核对实际端口 |
@@ -224,8 +227,8 @@ Test-NetConnection 127.0.0.1 -Port 7688 -InformationLevel Quiet; Test-Path "C:\U
 
 ## 七、一句话口诀
 
-> **随便开哪个代理软件（不用开 TUN）→ 换了软件就双击「切换代理后点我」→ 重启 Antigravity = 正常。
-> 突然不能用了 = 八成是 Antigravity 更新清了文件，双击「Antigravity（自动代理）」即可自动恢复（自愈版脚本，2026-08-26 起；当前 v3.6）。**
+> **随便开哪个代理软件 → 用「Antigravity（自动代理）」启动：免 TUN 时走 DLL 校准，TUN 时自动隔离 DLL 并直连 TUN。
+> 突然不能用了 = 先看启动输出是 `TUN-MODE`、`SWITCHED` 还是 `NO-PROXY`（当前脚本 v3.7）。**
 
 ---
 
@@ -233,6 +236,7 @@ Test-NetConnection 127.0.0.1 -Port 7688 -InformationLevel Quiet; Test-Path "C:\U
 
 | 日期 | Antigravity 版本 | 事件 / 动作 | 结果 |
 |---|---|---|---|
+| 2026-09-17 | — | 修复 TUN 与 DLL 劫持同时启用导致对话 `Failed to fetch` | 检测 TUN 配置/适配器 → 隔离 3 个劫持文件 → 跳过校准 → 干净启动；关闭 TUN 后自动恢复 |
 | 2026-09-15 | 更新后（exe 日期 09-11） | 发现 9/11 的自动更新再次清空了 3 个劫持文件（未被及时察觉）；运行 v3.6 自愈 + 校准 | REDEPLOYED 3 files → SWITCHED 至 v2rayN socks5://127.0.0.1:10808，约 4 秒完成 |
 | 2026-09-15 | — | 健壮性压测发现两处「假成功」缺陷并修复，发布 v3.6 | 修后回归：正常路径 / 端口纠错 / 多 port 键 / 配置损坏 / 0 字节 / BOM 清理 全部通过 |
 | 2026-08-27 | 未知（更新后） | 更新清空了 3 个劫持文件，自愈脚本 v3.0 重部署 + 校准端口 | REDEPLOYED 3 files → SWITCHED 至 v2rayN socks5://127.0.0.1:10808，Google 204 通 |
